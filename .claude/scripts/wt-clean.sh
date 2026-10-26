@@ -18,9 +18,13 @@ done
 
 LOCK_DIR="${TMPDIR:-/tmp}/wt-clean.lock"
 MIN_AGE_SECONDS=7200
-mkdir "$LOCK_DIR" 2>/dev/null || { echo "wt-clean already running"; exit 0; }
 held_file=$(mktemp)
-trap 'rm -f "$held_file"; rmdir "$LOCK_DIR"' EXIT
+if [[ $APPLY == 1 ]]; then
+  mkdir "$LOCK_DIR" 2>/dev/null || { echo "wt-clean --apply already running"; exit 0; }
+  trap 'rm -f "$held_file"; rmdir "$LOCK_DIR"' EXIT
+else
+  trap 'rm -f "$held_file"' EXIT
+fi
 find "$SESSIONS_DIR" -type f -name 'local_*.json' -print0 2>/dev/null \
   | xargs -0 grep -ho '"cwd"[[:space:]]*:[[:space:]]*"[^"]*"' 2>/dev/null \
   | sed -E 's/.*"cwd"[[:space:]]*:[[:space:]]*"([^"]*)"/\1/' \
@@ -44,7 +48,8 @@ while IFS= read -r wt; do
   changes=$(git -C "$wt" status --porcelain --untracked-files=no | wc -l | tr -d ' ')
   untracked=$(git -C "$wt" ls-files --others --exclude-standard | { grep -v '^node_modules$' || true; } | wc -l | tr -d ' ')
   on_branch=$(git -C "$wt" branch -a --contains HEAD 2>/dev/null | grep -vc 'HEAD detached' || true)
-  size=$(du -sh "$wt" 2>/dev/null | cut -f1)
+  size="-"
+  [[ $APPLY == 1 ]] || size=$(du -sh "$wt" 2>/dev/null | cut -f1)
   printf '%-45s %6s  changes=%-6s untracked=%-4s on_branch=%s\n' "$name" "$size" "$changes" "$untracked" "$on_branch"
 
   if [[ "$changes" == 0 && "$untracked" == 0 && "$on_branch" != 0 ]]; then
