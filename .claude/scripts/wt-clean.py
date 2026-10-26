@@ -1,0 +1,389 @@
+#!/usr/bin/env python3
+"""Manage git worktrees under <repo>/.claude/worktrees.
+
+  wt-clean           interactive picker: space selects, enter reviews, enter again deletes
+  wt-clean --list    print every worktree with its session badge, delete nothing
+  wt-clean --apply   delete orphans that are clean, on a branch and older than 2h (SessionStart hook)
+"""
+import curses
+import glob
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+
+REPO = os.environ.get("WT_REPO", os.path.expanduser("~/Documents/workspaces/lumin/lumin-platform"))
+WT_ROOT = os.path.join(REPO, ".claude", "worktrees") + os.sep
+TRASH_DIR = os.path.join(WT_ROOT, ".wt-trash")
+SESSIONS_DIR = os.path.expanduser("~/Library/Application Support/Claude/claude-code-sessions")
+LOCK_DIR = os.path.join(os.environ.get("TMPDIR", "/tmp"), "wt-clean.lock")
+MIN_AGE_SECONDS = 7200
+
+ACTIVE, ARCHIVED, ORPHAN = "active", "archived", "orphan"
+STATES = (ACTIVE, ARCHIVED, ORPHAN)
+BADGE = {ACTIVE: " CLAUDE ", ARCHIVED: " ARCHIVED ", ORPHAN: ""}
+SECTION = {
+    ACTIVE: "Open in Claude Code",
+    ARCHIVED: "Archived sessions",
+    ORPHAN: "No session (orphans)",
+}
+ENTER_KEYS = (curses.KEY_ENTER, 10, 13)
+
+GREEN, YELLOW, RED, CYAN, DIM, BOLD, RESET = (
+    "\033[32m", "\033[33m", "\033[31m", "\033[36m", "\033[2m", "\033[1m", "\033[0m"
+)
+
+
+def git(*args, cwd=REPO):
+    return subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True)
+
+
+def load_sessions():
+    sessions = {}
+    for path in glob.glob(os.path.join(SESSIONS_DIR, "**", "local_*.json"), recursive=True):
+        try:
+            with open(path) as f:
+                record = json.load(f)
+        except (OSError, ValueError):
+            continue
+        state = ARCHIVED if record.get("isArchived") else ACTIVE
+        for key in ("cwd", "worktreePath"):
+            wt = record.get(key)
+            if not wt:
+                continue
+            previous = sessions.get(wt)
+            if previous is None or (previous["state"] == ARCHIVED and state == ACTIVE):
+                sessions[wt] = {"state": state, "title": record.get("title") or ""}
+    return sessions
+
+
+def list_worktrees():
+    git("worktree", "prune")
+    out = git("worktree", "list", "--porcelain").stdout
+    paths = [line[len("worktree "):] for line in out.splitlines() if line.startswith("worktree ")]
+    return [p for p in paths if p.startswith(WT_ROOT) and os.path.isdir(p)]
+
+
+def inspect(path, sessions):
+    status = git("status", "--porcelain", cwd=path).stdout.splitlines()
+    untracked = [l for l in status if l.startswith("??") and l[3:].rstrip("/") != "node_modules"]
+    changes = [l for l in status if not l.startswith("??")]
+    head = git("rev-parse", "HEAD", cwd=path).stdout.strip()
+    branches = git("branch", "-a", "--contains", head, cwd=path).stdout.splitlines() if head else []
+    session = sessions.get(path, {"state": ORPHAN, "title": ""})
+    try:
+        age = time.time() - os.stat(os.path.join(path, ".git")).st_mtime
+    except OSError:
+        age = 0
+    return {
+        "path": path,
+        "name": os.path.basename(path),
+        "branch": git("branch", "--show-current", cwd=path).stdout.strip() or "(detached)",
+        "changes": len(changes),
+        "untracked": len(untracked),
+        "on_branch": any("HEAD detached" not in b for b in branches),
+        "state": session["state"],
+        "title": session["title"],
+        "age": age,
+    }
+
+
+def collect(progress=None):
+    sessions = load_sessions()
+    if not sessions:
+        sys.exit(f"No session records found in {SESSIONS_DIR}; refusing to continue.")
+    paths = list_worktrees()
+    rows = []
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        futures = [pool.submit(inspect, p, sessions) for p in paths]
+        for future in as_completed(futures):
+            rows.append(future.result())
+            if progress:
+                progress(len(rows), len(paths))
+    return sorted(rows, key=lambda r: (STATES.index(r["state"]), r["name"]))
+
+
+def is_clean(row):
+    return row["changes"] == 0 and row["untracked"] == 0 and row["on_branch"]
+
+
+def remove(row):
+    link = os.path.join(row["path"], "node_modules")
+    if os.path.islink(link):
+        os.unlink(link)
+    git("worktree", "unlock", row["path"])
+    os.makedirs(TRASH_DIR, exist_ok=True)
+    try:
+        os.rename(row["path"], os.path.join(TRASH_DIR, f"{row['name']}-{time.time_ns()}"))
+    except OSError:
+        git("worktree", "remove", "--force", "--force", row["path"])
+    return not os.path.isdir(row["path"])
+
+
+def empty_trash():
+    git("worktree", "prune")
+    if os.path.isdir(TRASH_DIR) and os.listdir(TRASH_DIR):
+        subprocess.Popen(
+            ["nice", "rm", "-rf", *[os.path.join(TRASH_DIR, n) for n in os.listdir(TRASH_DIR)]],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+
+
+def free_gb():
+    return shutil.disk_usage("/").free / 1024 ** 3
+
+
+def describe(row):
+    flags = []
+    if row["changes"]:
+        flags.append(f"{row['changes']} changed")
+    if row["untracked"]:
+        flags.append(f"{row['untracked']} untracked")
+    if not row["on_branch"]:
+        flags.append("unpushed HEAD")
+    return " · ".join(flags) or "clean"
+
+
+def run_list():
+    for row in collect():
+        print(f"{row['name']:<45} {BADGE[row['state']].strip():<9} {describe(row):<30} {row['title']}")
+
+
+def run_apply():
+    try:
+        os.mkdir(LOCK_DIR)
+    except FileExistsError:
+        print("wt-clean --apply already running")
+        return
+    try:
+        print(time.strftime("%Y-%m-%d %H:%M:%S"))
+        for row in collect():
+            if row["state"] == ORPHAN and is_clean(row) and row["age"] >= MIN_AGE_SECONDS:
+                print(("removed " if remove(row) else "FAILED  ") + row["name"])
+        empty_trash()
+    finally:
+        os.rmdir(LOCK_DIR)
+
+
+class Theme:
+    def __init__(self):
+        curses.start_color()
+        curses.use_default_colors()
+        rich = curses.COLORS >= 256
+        grey_bg, cursor_bg, dim_fg = (238, 236, 244) if rich else (curses.COLOR_BLACK, curses.COLOR_BLACK, curses.COLOR_WHITE)
+        pairs = {
+            "bar": (curses.COLOR_BLACK, curses.COLOR_CYAN),
+            "claude": (curses.COLOR_BLACK, curses.COLOR_CYAN),
+            "archived": (curses.COLOR_WHITE, grey_bg),
+            "clean": (curses.COLOR_GREEN, -1),
+            "dirty": (curses.COLOR_YELLOW, -1),
+            "danger": (curses.COLOR_RED, -1),
+            "section": (curses.COLOR_MAGENTA, -1),
+            "dim": (dim_fg, -1),
+            "cursor": (-1, cursor_bg),
+            "key": (curses.COLOR_BLACK, curses.COLOR_WHITE),
+            "delete": (curses.COLOR_WHITE, curses.COLOR_RED),
+        }
+        self.attr = {}
+        for i, (name, (fg, bg)) in enumerate(pairs.items(), start=1):
+            curses.init_pair(i, fg, bg)
+            self.attr[name] = curses.color_pair(i)
+
+    def __getitem__(self, name):
+        return self.attr[name]
+
+
+def put(scr, y, x, text, attr=0):
+    h, w = scr.getmaxyx()
+    if 0 <= y < h and x < w - 1:
+        scr.addnstr(y, x, text, max(0, w - 1 - x), attr)
+    return x + len(text)
+
+
+def fill(scr, y, attr):
+    w = scr.getmaxyx()[1]
+    put(scr, y, 0, " " * (w - 1), attr)
+
+
+def build_lines(rows):
+    lines = []
+    for state in STATES:
+        members = [i for i, r in enumerate(rows) if r["state"] == state]
+        if not members:
+            continue
+        if lines:
+            lines.append(("gap", None))
+        lines.append(("section", state))
+        lines.extend(("row", i) for i in members)
+    return lines
+
+
+def draw_header(scr, t, rows, selected):
+    fill(scr, 0, t["bar"])
+    x = put(scr, 0, 1, " wt-clean ", t["bar"] | curses.A_BOLD)
+    put(scr, 0, x + 1, f"{len(rows)} worktrees · {free_gb():.0f} GB free", t["bar"])
+    if selected:
+        label = f" {len(selected)} marked for deletion "
+        put(scr, 0, scr.getmaxyx()[1] - len(label) - 2, label, t["delete"] | curses.A_BOLD)
+
+
+def draw_footer(scr, t):
+    y = scr.getmaxyx()[0] - 1
+    fill(scr, y, t["dim"])
+    x = 1
+    for key, label in (("␣", "select"), ("a", "all orphans"), ("↑↓", "move"), ("↵", "review"), ("q", "quit")):
+        x = put(scr, y, x, f" {key} ", t["key"] | curses.A_BOLD)
+        x = put(scr, y, x, f" {label}   ", t["dim"])
+
+
+def draw_row(scr, t, y, row, marked, focused, name_w):
+    base = t["cursor"] if focused else 0
+    if focused:
+        fill(scr, y, base)
+    x = put(scr, y, 1, "▌" if focused else " ", t["section"] | base)
+    box = "[x]" if marked else "[ ]"
+    x = put(scr, y, x + 1, box, (t["danger"] | curses.A_BOLD if marked else t["dim"]) | base)
+    x = put(scr, y, x + 2, row["name"][:name_w].ljust(name_w), base | (curses.A_BOLD if focused else 0))
+    badge = BADGE[row["state"]]
+    if badge:
+        put(scr, y, x + 2, badge, t["claude" if row["state"] == ACTIVE else "archived"] | curses.A_BOLD)
+    x += 2 + 11
+    status = describe(row)
+    status_attr = t["clean"] if status == "clean" else t["dirty"]
+    put(scr, y, x, ("● " + status)[:24].ljust(24), status_attr | base)
+    put(scr, y, x + 26, row["title"] or row["branch"], t["dim"] | base)
+
+
+def draw_list(scr, t, rows, lines, selected, cursor, top):
+    scr.erase()
+    h, w = scr.getmaxyx()
+    draw_header(scr, t, rows, selected)
+    name_w = min(40, max(len(r["name"]) for r in rows))
+    for offset, (kind, value) in enumerate(lines[top:top + h - 3]):
+        y = 2 + offset
+        if kind == "section":
+            count = sum(1 for r in rows if r["state"] == value)
+            x = put(scr, y, 2, SECTION[value].upper(), t["section"] | curses.A_BOLD)
+            x = put(scr, y, x + 1, f"({count}) ", t["dim"])
+            put(scr, y, x, "─" * max(0, w - x - 3), t["dim"])
+        elif kind == "row":
+            draw_row(scr, t, y, rows[value], value in selected, top + offset == cursor, name_w)
+    draw_footer(scr, t)
+    scr.refresh()
+
+
+def draw_confirm(scr, t, picked):
+    h, w = scr.getmaxyx()
+    box_w = min(w - 4, 96)
+    visible = picked[: max(1, h - 12)]
+    box_h = len(visible) + 8 + (1 if len(picked) > len(visible) else 0)
+    top, left = max(1, (h - box_h) // 2), max(2, (w - box_w) // 2)
+    border = t["danger"] | curses.A_BOLD
+    for y in range(box_h):
+        put(scr, top + y, left, " " * box_w, 0)
+    put(scr, top, left, "╭" + "─" * (box_w - 2) + "╮", border)
+    for y in range(1, box_h - 1):
+        put(scr, top + y, left, "│", border)
+        put(scr, top + y, left + box_w - 1, "│", border)
+    put(scr, top + box_h - 1, left, "╰" + "─" * (box_w - 2) + "╯", border)
+    title = f" Delete {len(picked)} worktree{'s' if len(picked) > 1 else ''}? "
+    put(scr, top, left + 3, title, t["delete"] | curses.A_BOLD)
+    put(scr, top + 2, left + 3, "Uncommitted changes are deleted too. Branches and commits stay.", t["dirty"])
+    for i, row in enumerate(visible):
+        y = top + 4 + i
+        x = put(scr, y, left + 3, "✗ ", t["danger"] | curses.A_BOLD)
+        x = put(scr, y, x, row["name"][:38].ljust(39))
+        status = describe(row)
+        x = put(scr, y, x, status[:22].ljust(23), t["clean"] if status == "clean" else t["dirty"])
+        if row["state"] == ACTIVE:
+            put(scr, y, x, "⚠ open in Claude", t["claude"] | curses.A_BOLD)
+    if len(picked) > len(visible):
+        put(scr, top + 4 + len(visible), left + 5, f"… and {len(picked) - len(visible)} more", t["dim"])
+    y = top + box_h - 2
+    x = put(scr, y, left + 3, " ↵ ", t["delete"] | curses.A_BOLD)
+    x = put(scr, y, x, " delete    ", t["danger"] | curses.A_BOLD)
+    x = put(scr, y, x, " any key ", t["key"] | curses.A_BOLD)
+    put(scr, y, x, " back", t["dim"])
+    scr.refresh()
+
+
+def picker(scr, rows):
+    curses.curs_set(0)
+    t = Theme()
+    lines = build_lines(rows)
+    selectable = [i for i, (kind, _) in enumerate(lines) if kind == "row"]
+    selected, pos, top = set(), 0, 0
+    while True:
+        cursor = selectable[pos]
+        body = scr.getmaxyx()[0] - 3
+        if cursor < top:
+            top = max(0, cursor - 1)
+        elif cursor >= top + body:
+            top = cursor - body + 1
+        draw_list(scr, t, rows, lines, selected, cursor, top)
+        key = scr.getch()
+        current = lines[cursor][1]
+        if key == ord("q"):
+            return []
+        if key in (curses.KEY_DOWN, ord("j")):
+            pos = min(pos + 1, len(selectable) - 1)
+        elif key in (curses.KEY_UP, ord("k")):
+            pos = max(pos - 1, 0)
+        elif key == ord(" "):
+            selected ^= {current}
+            pos = min(pos + 1, len(selectable) - 1)
+        elif key == ord("a"):
+            orphans = {i for i, r in enumerate(rows) if r["state"] == ORPHAN}
+            selected = selected - orphans if orphans <= selected else selected | orphans
+        elif key in ENTER_KEYS and selected:
+            picked = [rows[i] for i in sorted(selected)]
+            draw_confirm(scr, t, picked)
+            if scr.getch() in ENTER_KEYS:
+                return picked
+
+
+def show_progress(done, total):
+    width = 30
+    filled = width * done // max(total, 1)
+    bar = "█" * filled + "░" * (width - filled)
+    sys.stderr.write(f"\r  {CYAN}Reading worktrees{RESET} {bar} {done}/{total}")
+    sys.stderr.flush()
+
+
+def run_interactive():
+    rows = collect(progress=show_progress)
+    sys.stderr.write("\r\033[K")
+    if not rows:
+        print("No worktrees under", WT_ROOT)
+        return
+    picked = curses.wrapper(picker, rows)
+    if not picked:
+        print(f"  {DIM}Nothing deleted.{RESET}")
+        return
+    print(f"\n  {BOLD}Deleting {len(picked)} worktree(s){RESET}\n")
+    failed = 0
+    for row in picked:
+        ok = remove(row)
+        failed += not ok
+        print(f"  {GREEN}✓{RESET} {row['name']}" if ok else f"  {RED}✗ failed{RESET} {row['name']}")
+    empty_trash()
+    color = RED if failed else GREEN
+    print(f"\n  {color}{BOLD}{len(picked) - failed} deleted{RESET}"
+          f"{f', {RED}{failed} failed{RESET}' if failed else ''}"
+          f" · {DIM}disk space frees up in the background over the next few minutes{RESET}\n")
+
+
+if __name__ == "__main__":
+    args = sys.argv[1:]
+    if args == ["--apply"]:
+        run_apply()
+    elif args == ["--list"]:
+        run_list()
+    elif not args:
+        run_interactive()
+    else:
+        sys.exit(__doc__)
