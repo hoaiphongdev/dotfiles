@@ -18,7 +18,9 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 REPO = os.environ.get("WT_REPO", os.path.expanduser("~/Documents/workspaces/lumin/lumin-platform"))
 WT_ROOT = os.path.join(REPO, ".claude", "worktrees") + os.sep
 TRASH_DIR = os.path.join(WT_ROOT, ".wt-trash")
-SESSIONS_DIR = os.path.expanduser("~/Library/Application Support/Claude/claude-code-sessions")
+APP_SUPPORT = os.path.expanduser("~/Library/Application Support")
+DEFAULT_SESSIONS_DIR = os.path.join(APP_SUPPORT, "Claude", "claude-code-sessions")
+PROFILES_DIR = os.path.join(APP_SUPPORT, "claude-dual", "profiles")
 LOCK_DIR = os.path.join(os.environ.get("TMPDIR", "/tmp"), "wt-clean.lock")
 MIN_AGE_SECONDS = 7200
 
@@ -41,14 +43,28 @@ def git(*args, cwd=REPO):
     return subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True)
 
 
+def session_stores():
+    profiles = sorted(glob.glob(os.path.join(PROFILES_DIR, "*", "")))
+    return [DEFAULT_SESSIONS_DIR, *[os.path.join(p, "data", "claude-code-sessions") for p in profiles]]
+
+
+def session_records():
+    paths = []
+    for store in session_stores():
+        if not os.access(store, os.R_OK | os.X_OK):
+            sys.exit(f"Cannot read session store {store}; refusing to continue.")
+        paths.extend(glob.glob(os.path.join(store, "**", "local_*.json"), recursive=True))
+    return paths
+
+
 def load_sessions():
     sessions = {}
-    for path in glob.glob(os.path.join(SESSIONS_DIR, "**", "local_*.json"), recursive=True):
+    for path in session_records():
         try:
             with open(path) as f:
                 record = json.load(f)
-        except (OSError, ValueError):
-            continue
+        except (OSError, ValueError) as error:
+            sys.exit(f"Cannot read session record {path}: {error}; refusing to continue.")
         state = ARCHIVED if record.get("isArchived") else ACTIVE
         for key in ("cwd", "worktreePath"):
             wt = record.get(key)
@@ -94,7 +110,7 @@ def inspect(path, sessions):
 def collect(progress=None):
     sessions = load_sessions()
     if not sessions:
-        sys.exit(f"No session records found in {SESSIONS_DIR}; refusing to continue.")
+        sys.exit(f"No session records found in {session_stores()}; refusing to continue.")
     paths = list_worktrees()
     rows = []
     with ThreadPoolExecutor(max_workers=8) as pool:
