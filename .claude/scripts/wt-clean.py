@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Manage git worktrees under <repo>/.claude/worktrees.
 
-  wt-clean           interactive picker: space selects, enter reviews, enter again deletes
+  wt-clean           interactive picker: space selects, s measures disk use, enter reviews, enter again deletes
+  wt-clean --size    same picker, measuring disk use from the start
   wt-clean --list    print every worktree with its session badge, delete nothing
   wt-clean --apply   delete orphans that are clean, on a branch and older than 2h (SessionStart hook)
 """
@@ -9,9 +10,11 @@ import curses
 import glob
 import json
 import os
+import queue
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
@@ -23,6 +26,8 @@ DEFAULT_SESSIONS_DIR = os.path.join(APP_SUPPORT, "Claude", "claude-code-sessions
 PROFILES_DIR = os.path.join(APP_SUPPORT, "claude-dual", "profiles")
 LOCK_DIR = os.path.join(os.environ.get("TMPDIR", "/tmp"), "wt-clean.lock")
 MIN_AGE_SECONDS = 7200
+SIZE_WORKERS = 4
+SIZE_REFRESH_MS = 200
 
 ACTIVE, ARCHIVED, ORPHAN = "active", "archived", "orphan"
 STATES = (ACTIVE, ARCHIVED, ORPHAN)
@@ -153,6 +158,40 @@ def free_gb():
     return shutil.disk_usage("/").free / 1024 ** 3
 
 
+def measure_sizes(rows):
+    sizes = {}
+    pending = queue.SimpleQueue()
+    for row in rows:
+        pending.put(row["path"])
+
+    def worker():
+        while True:
+            try:
+                path = pending.get_nowait()
+            except queue.Empty:
+                return
+            out = subprocess.run(["du", "-sk", path], capture_output=True, text=True).stdout.split()
+            sizes[path] = int(out[0]) * 1024 if out else 0
+
+    for _ in range(SIZE_WORKERS):
+        threading.Thread(target=worker, daemon=True).start()
+    return sizes
+
+
+def format_size(size):
+    if size is None:
+        return "…"
+    for unit, scale in (("GB", 1024 ** 3), ("MB", 1024 ** 2)):
+        if size >= scale:
+            return f"{size / scale:.1f} {unit}"
+    return f"{size / 1024:.0f} KB"
+
+
+def total_size(rows, sizes):
+    total = sum(sizes.get(r["path"], 0) for r in rows)
+    return format_size(total) if all(r["path"] in sizes for r in rows) else f"≥ {format_size(total)}"
+
+
 def describe(row):
     flags = []
     if row["changes"]:
@@ -204,6 +243,7 @@ class Theme:
             "key": (curses.COLOR_BLACK, curses.COLOR_WHITE),
             "delete": (curses.COLOR_WHITE, curses.COLOR_RED),
         }
+        pairs.update({f"{name}_focused": (pairs[name][0], cursor_bg) for name in ("clean", "dirty", "danger", "section")})
         self.attr = {}
         for i, (name, (fg, bg)) in enumerate(pairs.items(), start=1):
             curses.init_pair(i, fg, bg)
@@ -238,12 +278,19 @@ def build_lines(rows):
     return lines
 
 
-def draw_header(scr, t, rows, selected):
+def draw_header(scr, t, rows, selected, sizes):
     fill(scr, 0, t["bar"])
     x = put(scr, 0, 1, " wt-clean ", t["bar"] | curses.A_BOLD)
-    put(scr, 0, x + 1, f"{len(rows)} worktrees · {free_gb():.0f} GB free", t["bar"])
+    summary = f"{len(rows)} worktrees · {free_gb():.0f} GB free"
+    if sizes is not None:
+        summary += f" · du {total_size(rows, sizes)}"
+        if len(sizes) < len(rows):
+            summary += f" (measuring {len(sizes)}/{len(rows)})"
+    put(scr, 0, x + 1, summary, t["bar"])
     if selected:
         label = f" {len(selected)} marked for deletion "
+        if sizes is not None:
+            label += f"· du {total_size([rows[i] for i in selected], sizes)} "
         put(scr, 0, scr.getmaxyx()[1] - len(label) - 2, label, t["delete"] | curses.A_BOLD)
 
 
@@ -251,33 +298,38 @@ def draw_footer(scr, t):
     y = scr.getmaxyx()[0] - 1
     fill(scr, y, t["dim"])
     x = 1
-    for key, label in (("␣", "select"), ("a", "all orphans"), ("↑↓", "move"), ("↵", "review"), ("q", "quit")):
+    for key, label in (("␣", "select"), ("a", "all orphans"), ("s", "size"), ("↑↓", "move"), ("↵", "review"), ("q", "quit")):
         x = put(scr, y, x, f" {key} ", t["key"] | curses.A_BOLD)
         x = put(scr, y, x, f" {label}   ", t["dim"])
 
 
-def draw_row(scr, t, y, row, marked, focused, name_w):
+def draw_row(scr, t, y, row, marked, focused, name_w, sizes):
     base = t["cursor"] if focused else 0
+    suffix = "_focused" if focused else ""
+    dim = t["cursor"] if focused else t["dim"]
     if focused:
         fill(scr, y, base)
-    x = put(scr, y, 1, "▌" if focused else " ", t["section"] | base)
+    x = put(scr, y, 1, "▌" if focused else " ", t["section" + suffix])
     box = "[x]" if marked else "[ ]"
-    x = put(scr, y, x + 1, box, (t["danger"] | curses.A_BOLD if marked else t["dim"]) | base)
+    x = put(scr, y, x + 1, box, t["danger" + suffix] | curses.A_BOLD if marked else dim)
     x = put(scr, y, x + 2, row["name"][:name_w].ljust(name_w), base | (curses.A_BOLD if focused else 0))
     badge = BADGE[row["state"]]
     if badge:
         put(scr, y, x + 2, badge, t["claude" if row["state"] == ACTIVE else "archived"] | curses.A_BOLD)
     x += 2 + 11
+    if sizes is not None:
+        put(scr, y, x, format_size(sizes.get(row["path"])).rjust(8), base | curses.A_BOLD)
+        x += 10
     status = describe(row)
-    status_attr = t["clean"] if status == "clean" else t["dirty"]
-    put(scr, y, x, ("● " + status)[:24].ljust(24), status_attr | base)
-    put(scr, y, x + 26, row["title"] or row["branch"], t["dim"] | base)
+    status_attr = t[("clean" if status == "clean" else "dirty") + suffix]
+    put(scr, y, x, ("● " + status)[:24].ljust(24), status_attr)
+    put(scr, y, x + 26, row["title"] or row["branch"], dim)
 
 
-def draw_list(scr, t, rows, lines, selected, cursor, top):
+def draw_list(scr, t, rows, lines, selected, cursor, top, sizes):
     scr.erase()
     h, w = scr.getmaxyx()
-    draw_header(scr, t, rows, selected)
+    draw_header(scr, t, rows, selected, sizes)
     name_w = min(40, max(len(r["name"]) for r in rows))
     for offset, (kind, value) in enumerate(lines[top:top + h - 3]):
         y = 2 + offset
@@ -285,14 +337,16 @@ def draw_list(scr, t, rows, lines, selected, cursor, top):
             count = sum(1 for r in rows if r["state"] == value)
             x = put(scr, y, 2, SECTION[value].upper(), t["section"] | curses.A_BOLD)
             x = put(scr, y, x + 1, f"({count}) ", t["dim"])
+            if sizes is not None:
+                x = put(scr, y, x, f"{total_size([r for r in rows if r['state'] == value], sizes)} ", t["dim"])
             put(scr, y, x, "─" * max(0, w - x - 3), t["dim"])
         elif kind == "row":
-            draw_row(scr, t, y, rows[value], value in selected, top + offset == cursor, name_w)
+            draw_row(scr, t, y, rows[value], value in selected, top + offset == cursor, name_w, sizes)
     draw_footer(scr, t)
     scr.refresh()
 
 
-def draw_confirm(scr, t, picked):
+def draw_confirm(scr, t, picked, sizes):
     h, w = scr.getmaxyx()
     box_w = min(w - 4, 96)
     visible = picked[: max(1, h - 12)]
@@ -319,6 +373,9 @@ def draw_confirm(scr, t, picked):
             put(scr, y, x, "⚠ open in Claude", t["claude"] | curses.A_BOLD)
     if len(picked) > len(visible):
         put(scr, top + 4 + len(visible), left + 5, f"… and {len(picked) - len(visible)} more", t["dim"])
+    if sizes is not None:
+        note = "APFS clones share blocks, real space freed can be far lower"
+        put(scr, top + box_h - 3, left + 3, f"du size: {total_size(picked, sizes)} · {note}", curses.A_BOLD)
     y = top + box_h - 2
     x = put(scr, y, left + 3, " ↵ ", t["delete"] | curses.A_BOLD)
     x = put(scr, y, x, " delete    ", t["danger"] | curses.A_BOLD)
@@ -327,12 +384,13 @@ def draw_confirm(scr, t, picked):
     scr.refresh()
 
 
-def picker(scr, rows):
+def picker(scr, rows, measure):
     curses.curs_set(0)
     t = Theme()
     lines = build_lines(rows)
     selectable = [i for i, (kind, _) in enumerate(lines) if kind == "row"]
     selected, pos, top = set(), 0, 0
+    sizes = measure_sizes(rows) if measure else None
     while True:
         cursor = selectable[pos]
         body = scr.getmaxyx()[0] - 3
@@ -340,7 +398,8 @@ def picker(scr, rows):
             top = max(0, cursor - 1)
         elif cursor >= top + body:
             top = cursor - body + 1
-        draw_list(scr, t, rows, lines, selected, cursor, top)
+        draw_list(scr, t, rows, lines, selected, cursor, top, sizes)
+        scr.timeout(SIZE_REFRESH_MS if sizes is not None and len(sizes) < len(rows) else -1)
         key = scr.getch()
         current = lines[cursor][1]
         if key == ord("q"):
@@ -355,9 +414,12 @@ def picker(scr, rows):
         elif key == ord("a"):
             orphans = {i for i, r in enumerate(rows) if r["state"] == ORPHAN}
             selected = selected - orphans if orphans <= selected else selected | orphans
+        elif key == ord("s") and sizes is None:
+            sizes = measure_sizes(rows)
         elif key in ENTER_KEYS and selected:
             picked = [rows[i] for i in sorted(selected)]
-            draw_confirm(scr, t, picked)
+            scr.timeout(-1)
+            draw_confirm(scr, t, picked, sizes)
             if scr.getch() in ENTER_KEYS:
                 return picked
 
@@ -370,13 +432,13 @@ def show_progress(done, total):
     sys.stderr.flush()
 
 
-def run_interactive():
+def run_interactive(measure=False):
     rows = collect(progress=show_progress)
     sys.stderr.write("\r\033[K")
     if not rows:
         print("No worktrees under", WT_ROOT)
         return
-    picked = curses.wrapper(picker, rows)
+    picked = curses.wrapper(picker, rows, measure)
     if not picked:
         print(f"  {DIM}Nothing deleted.{RESET}")
         return
@@ -399,6 +461,8 @@ if __name__ == "__main__":
         run_apply()
     elif args == ["--list"]:
         run_list()
+    elif args == ["--size"]:
+        run_interactive(measure=True)
     elif not args:
         run_interactive()
     else:
