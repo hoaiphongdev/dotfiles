@@ -31,7 +31,6 @@ SIZE_REFRESH_MS = 200
 
 ACTIVE, ARCHIVED, ORPHAN = "active", "archived", "orphan"
 STATES = (ACTIVE, ARCHIVED, ORPHAN)
-BADGE = {ACTIVE: " CLAUDE ", ARCHIVED: " ARCHIVED ", ORPHAN: ""}
 SECTION = {
     ACTIVE: "Open in Claude Code",
     ARCHIVED: "Archived sessions",
@@ -50,21 +49,22 @@ def git(*args, cwd=REPO):
 
 def session_stores():
     profiles = sorted(glob.glob(os.path.join(PROFILES_DIR, "*", "")))
-    return [DEFAULT_SESSIONS_DIR, *[os.path.join(p, "data", "claude-code-sessions") for p in profiles]]
+    return [("claude", DEFAULT_SESSIONS_DIR),
+            *[(os.path.basename(os.path.dirname(p)), os.path.join(p, "data", "claude-code-sessions")) for p in profiles]]
 
 
 def session_records():
-    paths = []
-    for store in session_stores():
+    records = []
+    for profile, store in session_stores():
         if not os.access(store, os.R_OK | os.X_OK):
             sys.exit(f"Cannot read session store {store}; refusing to continue.")
-        paths.extend(glob.glob(os.path.join(store, "**", "local_*.json"), recursive=True))
-    return paths
+        records.extend((profile, p) for p in glob.glob(os.path.join(store, "**", "local_*.json"), recursive=True))
+    return records
 
 
 def load_sessions():
     sessions = {}
-    for path in session_records():
+    for profile, path in session_records():
         try:
             with open(path) as f:
                 record = json.load(f)
@@ -77,7 +77,7 @@ def load_sessions():
                 continue
             previous = sessions.get(wt)
             if previous is None or (previous["state"] == ARCHIVED and state == ACTIVE):
-                sessions[wt] = {"state": state, "title": record.get("title") or ""}
+                sessions[wt] = {"state": state, "title": record.get("title") or "", "profile": profile}
     return sessions
 
 
@@ -94,7 +94,7 @@ def inspect(path, sessions):
     changes = [l for l in status if not l.startswith("??")]
     head = git("rev-parse", "HEAD", cwd=path).stdout.strip()
     branches = git("branch", "-a", "--contains", head, cwd=path).stdout.splitlines() if head else []
-    session = sessions.get(path, {"state": ORPHAN, "title": ""})
+    session = sessions.get(path, {"state": ORPHAN, "title": "", "profile": ""})
     try:
         age = time.time() - os.stat(os.path.join(path, ".git")).st_mtime
     except OSError:
@@ -108,6 +108,7 @@ def inspect(path, sessions):
         "on_branch": any("HEAD detached" not in b for b in branches),
         "state": session["state"],
         "title": session["title"],
+        "profile": session["profile"],
         "age": age,
     }
 
@@ -115,7 +116,7 @@ def inspect(path, sessions):
 def collect(progress=None):
     sessions = load_sessions()
     if not sessions:
-        sys.exit(f"No session records found in {session_stores()}; refusing to continue.")
+        sys.exit(f"No session records found in {[store for _, store in session_stores()]}; refusing to continue.")
     paths = list_worktrees()
     rows = []
     with ThreadPoolExecutor(max_workers=8) as pool:
@@ -205,7 +206,7 @@ def describe(row):
 
 def run_list():
     for row in collect():
-        print(f"{row['name']:<45} {BADGE[row['state']].strip():<9} {describe(row):<30} {row['title']}")
+        print(f"{row['name']:<45} {row['profile'].upper():<9} {row['state']:<9} {describe(row):<30} {row['title']}")
 
 
 def run_apply():
@@ -313,8 +314,8 @@ def draw_row(scr, t, y, row, marked, focused, name_w, sizes):
     box = "[x]" if marked else "[ ]"
     x = put(scr, y, x + 1, box, t["danger" + suffix] | curses.A_BOLD if marked else dim)
     x = put(scr, y, x + 2, row["name"][:name_w].ljust(name_w), base | (curses.A_BOLD if focused else 0))
-    badge = BADGE[row["state"]]
-    if badge:
+    if row["state"] != ORPHAN:
+        badge = f" {row['profile'].upper()[:9]} "
         put(scr, y, x + 2, badge, t["claude" if row["state"] == ACTIVE else "archived"] | curses.A_BOLD)
     x += 2 + 11
     if sizes is not None:
