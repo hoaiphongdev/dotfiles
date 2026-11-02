@@ -4,7 +4,9 @@
   wt-clean           interactive picker: space selects, s measures disk use, enter reviews, enter again deletes
   wt-clean --size    same picker, measuring disk use from the start
   wt-clean --list    print every worktree with its session badge, delete nothing
-  wt-clean --apply   delete orphans that are clean, on a branch and older than 2h (SessionStart hook)
+  wt-clean --apply   delete orphans of the default repo that are clean, on a branch and older than 2h (SessionStart hook)
+
+The picker and --list cover every repo a session points at, or only WT_REPO when it is set.
 """
 import curses
 import glob
@@ -19,8 +21,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 REPO = os.environ.get("WT_REPO", os.path.expanduser("~/Documents/workspaces/lumin/lumin-platform"))
-WT_ROOT = os.path.join(REPO, ".claude", "worktrees") + os.sep
-TRASH_DIR = os.path.join(WT_ROOT, ".wt-trash")
+WORKTREES_DIR = os.path.join(".claude", "worktrees") + os.sep
 APP_SUPPORT = os.path.expanduser("~/Library/Application Support")
 DEFAULT_SESSIONS_DIR = os.path.join(APP_SUPPORT, "Claude", "claude-code-sessions")
 PROFILES_DIR = os.path.join(APP_SUPPORT, "claude-dual", "profiles")
@@ -81,14 +82,22 @@ def load_sessions():
     return sessions
 
 
-def list_worktrees():
-    git("worktree", "prune")
-    out = git("worktree", "list", "--porcelain").stdout
+def session_repos(sessions):
+    if "WT_REPO" in os.environ:
+        return [REPO]
+    marker = os.sep + WORKTREES_DIR
+    found = {wt.split(marker)[0] for wt in sessions if marker in wt}
+    return sorted(r for r in found | {REPO} if os.path.isdir(r))
+
+
+def list_worktrees(repo):
+    out = git("worktree", "list", "--porcelain", cwd=repo).stdout
     paths = [line[len("worktree "):] for line in out.splitlines() if line.startswith("worktree ")]
-    return [p for p in paths if p.startswith(WT_ROOT) and os.path.isdir(p)]
+    root = os.path.join(repo, WORKTREES_DIR)
+    return [p for p in paths if p.startswith(root) and os.path.isdir(p)]
 
 
-def inspect(path, sessions):
+def inspect(repo, path, sessions):
     status = git("status", "--porcelain", cwd=path).stdout.splitlines()
     untracked = [l for l in status if l.startswith("??") and l[3:].rstrip("/") != "node_modules"]
     changes = [l for l in status if not l.startswith("??")]
@@ -100,6 +109,7 @@ def inspect(path, sessions):
     except OSError:
         age = 0
     return {
+        "repo": repo,
         "path": path,
         "name": os.path.basename(path),
         "branch": git("branch", "--show-current", cwd=path).stdout.strip() or "(detached)",
@@ -113,19 +123,23 @@ def inspect(path, sessions):
     }
 
 
-def collect(progress=None):
+def collect(progress=None, every_repo=True):
     sessions = load_sessions()
     if not sessions:
         sys.exit(f"No session records found in {[store for _, store in session_stores()]}; refusing to continue.")
-    paths = list_worktrees()
+    repos = session_repos(sessions) if every_repo else [REPO]
+    paths = [(repo, p) for repo in repos for p in list_worktrees(repo)]
     rows = []
     with ThreadPoolExecutor(max_workers=8) as pool:
-        futures = [pool.submit(inspect, p, sessions) for p in paths]
+        futures = [pool.submit(inspect, repo, p, sessions) for repo, p in paths]
         for future in as_completed(futures):
             rows.append(future.result())
             if progress:
                 progress(len(rows), len(paths))
-    return sorted(rows, key=lambda r: (STATES.index(r["state"]), r["name"]))
+    tagged = len({r["repo"] for r in rows}) > 1
+    for row in rows:
+        row["tag"] = os.path.basename(row["repo"]) if tagged else ""
+    return sorted(rows, key=lambda r: (STATES.index(r["state"]), r["repo"], r["name"]))
 
 
 def is_clean(row):
@@ -136,20 +150,26 @@ def remove(row):
     link = os.path.join(row["path"], "node_modules")
     if os.path.islink(link):
         os.unlink(link)
-    git("worktree", "unlock", row["path"])
-    os.makedirs(TRASH_DIR, exist_ok=True)
+    git("worktree", "unlock", row["path"], cwd=row["repo"])
+    trash = trash_dir(row["repo"])
+    os.makedirs(trash, exist_ok=True)
     try:
-        os.rename(row["path"], os.path.join(TRASH_DIR, f"{row['name']}-{time.time_ns()}"))
+        os.rename(row["path"], os.path.join(trash, f"{row['name']}-{time.time_ns()}"))
     except OSError:
-        git("worktree", "remove", "--force", "--force", row["path"])
+        git("worktree", "remove", "--force", "--force", row["path"], cwd=row["repo"])
     return not os.path.isdir(row["path"])
 
 
-def empty_trash():
-    git("worktree", "prune")
-    if os.path.isdir(TRASH_DIR) and os.listdir(TRASH_DIR):
+def trash_dir(repo):
+    return os.path.join(repo, WORKTREES_DIR, ".wt-trash")
+
+
+def empty_trash(repo):
+    git("worktree", "prune", cwd=repo)
+    trash = trash_dir(repo)
+    if os.path.isdir(trash) and os.listdir(trash):
         subprocess.Popen(
-            ["nice", "rm", "-rf", *[os.path.join(TRASH_DIR, n) for n in os.listdir(TRASH_DIR)]],
+            ["nice", "rm", "-rf", *[os.path.join(trash, n) for n in os.listdir(trash)]],
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             start_new_session=True,
         )
@@ -206,7 +226,7 @@ def describe(row):
 
 def run_list():
     for row in collect():
-        print(f"{row['name']:<45} {row['profile'].upper():<9} {row['state']:<9} {describe(row):<30} {row['title']}")
+        print(f"{row['name']:<45} {row['tag']:<16} {row['profile'].upper():<9} {row['state']:<9} {describe(row):<30} {row['title']}")
 
 
 def run_apply():
@@ -217,10 +237,10 @@ def run_apply():
         return
     try:
         print(time.strftime("%Y-%m-%d %H:%M:%S"))
-        for row in collect():
+        for row in collect(every_repo=False):
             if row["state"] == ORPHAN and is_clean(row) and row["age"] >= MIN_AGE_SECONDS:
                 print(("removed " if remove(row) else "FAILED  ") + row["name"])
-        empty_trash()
+        empty_trash(REPO)
     finally:
         os.rmdir(LOCK_DIR)
 
@@ -234,7 +254,6 @@ class Theme:
         pairs = {
             "bar": (curses.COLOR_BLACK, curses.COLOR_CYAN),
             "claude": (curses.COLOR_BLACK, curses.COLOR_CYAN),
-            "archived": (curses.COLOR_WHITE, grey_bg),
             "clean": (curses.COLOR_GREEN, -1),
             "dirty": (curses.COLOR_YELLOW, -1),
             "danger": (curses.COLOR_RED, -1),
@@ -245,6 +264,15 @@ class Theme:
             "delete": (curses.COLOR_WHITE, curses.COLOR_RED),
         }
         pairs.update({f"{name}_focused": (pairs[name][0], cursor_bg) for name in ("clean", "dirty", "danger", "section")})
+        badges = {
+            "claude": 173 if rich else curses.COLOR_YELLOW,
+            "lumin": 15 if rich else curses.COLOR_WHITE,
+            "personal": 37 if rich else curses.COLOR_CYAN,
+            "other": curses.COLOR_MAGENTA,
+        }
+        for name, color in badges.items():
+            pairs[f"badge_{name}"] = (curses.COLOR_BLACK, color)
+            pairs[f"badge_{name}_archived"] = (color, grey_bg)
         self.attr = {}
         for i, (name, (fg, bg)) in enumerate(pairs.items(), start=1):
             curses.init_pair(i, fg, bg)
@@ -252,6 +280,10 @@ class Theme:
 
     def __getitem__(self, name):
         return self.attr[name]
+
+    def badge(self, row):
+        name = f"badge_{row['profile']}" if f"badge_{row['profile']}" in self.attr else "badge_other"
+        return self.attr[name + ("_archived" if row["state"] == ARCHIVED else "")]
 
 
 def put(scr, y, x, text, attr=0):
@@ -316,7 +348,7 @@ def draw_row(scr, t, y, row, marked, focused, name_w, sizes):
     x = put(scr, y, x + 2, row["name"][:name_w].ljust(name_w), base | (curses.A_BOLD if focused else 0))
     if row["state"] != ORPHAN:
         badge = f" {row['profile'].upper()[:9]} "
-        put(scr, y, x + 2, badge, t["claude" if row["state"] == ACTIVE else "archived"] | curses.A_BOLD)
+        put(scr, y, x + 2, badge, t.badge(row) | curses.A_BOLD)
     x += 2 + 11
     if sizes is not None:
         put(scr, y, x, format_size(sizes.get(row["path"])).rjust(8), base | curses.A_BOLD)
@@ -324,7 +356,8 @@ def draw_row(scr, t, y, row, marked, focused, name_w, sizes):
     status = describe(row)
     status_attr = t[("clean" if status == "clean" else "dirty") + suffix]
     put(scr, y, x, ("● " + status)[:24].ljust(24), status_attr)
-    put(scr, y, x + 26, row["title"] or row["branch"], dim)
+    title = row["title"] or row["branch"]
+    put(scr, y, x + 26, f"{row['tag']} · {title}" if row["tag"] else title, dim)
 
 
 def draw_list(scr, t, rows, lines, selected, cursor, top, sizes):
@@ -437,7 +470,7 @@ def run_interactive(measure=False):
     rows = collect(progress=show_progress)
     sys.stderr.write("\r\033[K")
     if not rows:
-        print("No worktrees under", WT_ROOT)
+        print("No worktrees found")
         return
     picked = curses.wrapper(picker, rows, measure)
     if not picked:
@@ -449,7 +482,8 @@ def run_interactive(measure=False):
         ok = remove(row)
         failed += not ok
         print(f"  {GREEN}✓{RESET} {row['name']}" if ok else f"  {RED}✗ failed{RESET} {row['name']}")
-    empty_trash()
+    for repo in {row["repo"] for row in picked}:
+        empty_trash(repo)
     color = RED if failed else GREEN
     print(f"\n  {color}{BOLD}{len(picked) - failed} deleted{RESET}"
           f"{f', {RED}{failed} failed{RESET}' if failed else ''}"
