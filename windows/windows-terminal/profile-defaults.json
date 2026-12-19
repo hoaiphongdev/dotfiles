@@ -1,0 +1,13 @@
+{
+  "colorScheme": "Catppuccin Mocha",
+  "font": { "face": "CaskaydiaCove NF", "size": 12, "weight": "normal", "features": { "calt": 1, "ss01": 1 } },
+  "opacity": 88,
+  "useAcrylic": true,
+  "padding": "14, 10, 14, 10",
+  "cursorShape": "bar",
+  "antialiasingMode": "cleartype",
+  "intenseTextStyle": "all",
+  "scrollbarState": "hidden",
+  "historySize": 20000,
+  "bellStyle": "none"
+}
