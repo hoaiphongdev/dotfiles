@@ -5,7 +5,7 @@ Terminal Windows cho giống bên Mac: `z` (zoxide), prompt Oh My Posh, Nerd Fon
 | Thành phần | Chi tiết |
 |---|---|
 | **zoxide** | `z <tên>` nhảy tới thư mục hay dùng, `zi` chọn bằng fzf |
-| **Oh My Posh** | theme `ohmyposh/h-mocha.omp.json`: OS, user, path, git (nhánh, ahead/behind, thay đổi, stash), thời gian chạy lệnh (>0.5s), mã lỗi, node/python, giờ; transient prompt `❯` |
+| **Oh My Posh** | theme `ohmyposh/h-mocha.omp.json`: OS, user, path, git (nhánh, ahead/behind, thay đổi, stash), thời gian chạy lệnh (>0.5s), mã lỗi, node/python, giờ; transient prompt `❯`. Trong Terminal panel của app Claude (font không có icon) tự dùng `h-mocha-lite.omp.json`: cùng màu, chữ thay icon, tắt Terminal-Icons |
 | **Nerd Font** | CaskaydiaCove NF (cài per-user qua `oh-my-posh font install`) |
 | **Windows Terminal** | terminal mặc định, Catppuccin Mocha, acrylic 88%, padding 14/10, cursor bar, tab theme tối + Mica |
 | **PSReadLine ≥ 2.2** | gợi ý lịch sử dạng ListView (F2 đổi Inline/List), ↑/↓ tìm theo prefix, Tab = menu, tô màu Mocha |

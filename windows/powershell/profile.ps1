@@ -13,7 +13,9 @@ foreach ($p in ([Environment]::GetEnvironmentVariable('Path','User') -split ';')
 Remove-Variable __cur, p -ErrorAction SilentlyContinue
 
 # --- Prompt: Oh My Posh (Catppuccin Mocha style theme) ---
-$ompTheme = Join-Path (Split-Path $PSScriptRoot) 'ohmyposh/h-mocha.omp.json'
+# Terminals without a Nerd Font (the Claude desktop Terminal panel) get the icon-free variant
+$ompName = if ($env:TERM_PROGRAM -eq 'claude-desktop') { 'h-mocha-lite.omp.json' } else { 'h-mocha.omp.json' }
+$ompTheme = Join-Path (Split-Path $PSScriptRoot) "ohmyposh/$ompName"
 if (Get-Command oh-my-posh -ErrorAction SilentlyContinue) {
     oh-my-posh init pwsh --config $ompTheme | Invoke-Expression
 }
@@ -52,7 +54,7 @@ if (Get-Module -ListAvailable PSReadLine | Where-Object { $_.Version -ge [versio
 }
 
 # --- Icons for ls / dir ---
-if (Get-Module -ListAvailable Terminal-Icons) { Import-Module Terminal-Icons }
+if (($env:TERM_PROGRAM -ne 'claude-desktop') -and (Get-Module -ListAvailable Terminal-Icons)) { Import-Module Terminal-Icons }
 
 # --- fzf: Ctrl+T = find file, Ctrl+R = fuzzy history ---
 if ((Get-Command fzf -ErrorAction SilentlyContinue) -and (Get-Module -ListAvailable PSFzf)) {
