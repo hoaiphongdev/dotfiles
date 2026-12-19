@@ -1,6 +1,6 @@
 {
   "name": "Catppuccin Mocha",
-  "tab": { "background": "#1E1E2EFF", "unfocusedBackground": "#11111BFF", "showCloseButton": "onHover" },
+  "tab": { "background": "#1E1E2EFF", "unfocusedBackground": "#11111BFF", "showCloseButton": "hover" },
   "tabRow": { "background": "#181825FF", "unfocusedBackground": "#11111BFF" },
   "window": { "applicationTheme": "dark", "useMica": true }
 }
